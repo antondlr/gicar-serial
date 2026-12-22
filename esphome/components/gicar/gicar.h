@@ -188,11 +188,16 @@ class GicarBridge : public PollingComponent {
   // Recovery watchdog: the module's BT stack can wedge such that scans never
   // see the machine again, and reinitialising bluedroid in software does not
   // clear it (tried, and it failed against a real wedge) - only a chip reset
-  // does. last_ok_at_ is the last time we were connected, or boot.
-  uint32_t last_ok_at_{0};
+  // does. An outage runs from the first failed request or lost link (or boot)
+  // until the next valid reply from the machine.
+  bool in_outage_{true};
+  uint32_t outage_started_at_{0};
+  uint8_t failed_requests_{0};
   uint8_t recovery_reboots_{0};
   ESPPreferenceObject recovery_pref_;
-  void note_connected_();
+  void note_ok_();
+  void note_outage_();
+  void request_failed_();
   void check_recovery_();
 
   uint32_t last_connect_attempt_{0};

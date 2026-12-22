@@ -15,7 +15,7 @@ esphome:
   friendly_name: Gicar Bridge
   project:
     name: antondlr.gicar-bridge
-    version: "1.0.0"
+    version: "1.0.1"
 
 # Lets ESPHome offer this device for adoption in the dashboard, and tells it
 # where the config came from so it can be updated in place.
@@ -114,7 +114,7 @@ time:
 # would rather not be moved by upstream changes. For local development on the
 # component itself, use dev.yaml, which overrides this with a local path.
 external_components:
-  - source: github://antondlr/gicar-serial@v1.0.0
+  - source: github://antondlr/gicar-serial@v1.0.1
     components: [gicar]
 
 gicar:

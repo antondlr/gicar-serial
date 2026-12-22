@@ -34,13 +34,19 @@ static const uint32_t RAW_QUIET_MS = 400;
 static const uint32_t SCAN_DURATION_MS = 15000;
 static const uint32_t SCAN_IDLE_MS = 30000;  // gap between scan cycles while the device isn't found
 static const uint8_t MAX_CONNECT_ATTEMPTS = 5;
-// How long to go without a connection before assuming the BT stack has
-// wedged and rebooting to clear it. Comfortably longer than a machine
-// power-cycle plus a scan/connect cycle.
+// This many requests in a row without a valid reply means the link is dead
+// even though the BT stack still calls it connected - drop it and rescan.
+static const uint8_t MAX_FAILED_REQUESTS = 3;
+// How long an outage (no valid reply from the machine, linked or not) may last
+// before assuming the BT stack has wedged and rebooting to clear it. The first
+// reboot comes quickly, since a wedge never clears by itself; it still leaves
+// room for a few scan cycles.
+static const uint32_t BT_FIRST_RECOVERY_TIMEOUT_MS = 3 * 60 * 1000;
 static const uint32_t BT_RECOVERY_TIMEOUT_MS = 10 * 60 * 1000;
-// Give up rebooting after this many attempts with no successful connect in
-// between - otherwise the ESP would reboot all night while the machine is
-// simply switched off. Reset to zero on every successful connect.
+// After this many reboots without a valid reply the machine is most likely
+// just switched off, so slow down - but never stop, or a wedge at that point
+// would need a manual restart. Reset to zero on every valid reply.
+static const uint32_t BT_SLOW_RECOVERY_TIMEOUT_MS = 60 * 60 * 1000;
 static const uint8_t MAX_RECOVERY_REBOOTS = 3;
 
 void GicarBridge::start_scan_() {
@@ -110,7 +116,9 @@ void GicarBridge::reconnect_bluetooth() {
   connect_attempts_ = 0;
   last_connect_attempt_ = 0;
   conn_phase_ = ConnPhase::SCANNING;
-  last_ok_at_ = millis();
+  failed_requests_ = 0;
+  in_outage_ = true;
+  outage_started_at_ = millis();
   set_status_("reconnecting");
 }
 
@@ -135,12 +143,12 @@ void GicarBridge::setup() {
     ESP_LOGI(TAG, "Cleared cached bond for configured address (err=%d)", err);
   }
 
-  last_ok_at_ = millis();
+  outage_started_at_ = millis();
   recovery_pref_ = global_preferences->make_preference<uint8_t>(fnv1_hash("gicar_recovery_reboots"));
   if (!recovery_pref_.load(&recovery_reboots_))
     recovery_reboots_ = 0;
   if (recovery_reboots_ != 0)
-    ESP_LOGW(TAG, "%u Bluetooth recovery reboot(s) so far with no successful connect", recovery_reboots_);
+    ESP_LOGW(TAG, "%u Bluetooth recovery reboot(s) so far with no valid reply", recovery_reboots_);
 
   // Restore the last live-set read interval (see set_read_interval_seconds)
   // - the YAML update_interval only acts as the default before one is set.
@@ -236,7 +244,8 @@ void GicarBridge::try_connect_() {
   if (serial_bt_.connect(scanned_mac_)) {
     connected_ = true;
     connected_at_ = millis();
-    note_connected_();
+    failed_requests_ = 0;
+    read_requested_ = true;
     state_ = State::IDLE;
     rx_buffer_.clear();
     ESP_LOGI(TAG, "Connected");
@@ -520,7 +529,7 @@ void GicarBridge::handle_incoming_() {
 
     if (calculated != expected) {
       ESP_LOGW(TAG, "Checksum mismatch: expected 0x%02X, got 0x%02X", expected, calculated);
-      state_ = State::IDLE;
+      request_failed_();
       return;
     }
 
@@ -531,6 +540,7 @@ void GicarBridge::handle_incoming_() {
 
     has_payload_ = true;
     ESP_LOGD(TAG, "Read OK");
+    note_ok_();
     publish_all_();
     state_ = State::IDLE;
   } else if (state_ == State::WRITING) {
@@ -539,6 +549,7 @@ void GicarBridge::handle_incoming_() {
 
     ESP_LOGV(TAG, "Full write response (%d chars): %s", (int) rx_buffer_.size(), rx_buffer_.c_str());
     std::string answer = rx_buffer_.substr(9, 2);
+    note_ok_();  // even a refused write proves the link is alive
     state_ = State::IDLE;
     if (answer == "OK") {
       ESP_LOGI(TAG, "Write OK");
@@ -560,41 +571,74 @@ void GicarBridge::handle_incoming_() {
   }
 }
 
-// Called whenever a connection is established: clears the watchdog and the
+// Called on every valid reply. A connection alone proves nothing: the stack can
+// report a link that never carries an answer. Ends the outage and clears the
 // persisted reboot counter, so a later wedge gets a fresh set of attempts.
-void GicarBridge::note_connected_() {
-  last_ok_at_ = millis();
+void GicarBridge::note_ok_() {
+  failed_requests_ = 0;
+  in_outage_ = false;
   if (recovery_reboots_ != 0) {
     recovery_reboots_ = 0;
     recovery_pref_.save(&recovery_reboots_);
   }
 }
 
+// Starts the recovery clock, unless it is already running.
+void GicarBridge::note_outage_() {
+  if (in_outage_)
+    return;
+  in_outage_ = true;
+  outage_started_at_ = millis();
+}
+
+// A request got no reply, or a corrupt one. Retry right away rather than at
+// the next poll, and drop the link once it has clearly gone dead.
+void GicarBridge::request_failed_() {
+  note_outage_();
+  state_ = State::IDLE;
+  rx_buffer_.clear();
+  pending_write_confirm_ = nullptr;
+  read_requested_ = true;
+  if (++failed_requests_ < MAX_FAILED_REQUESTS)
+    return;
+  ESP_LOGW(TAG, "No valid reply to %u requests in a row - link is dead, reconnecting", failed_requests_);
+  failed_requests_ = 0;
+  serial_bt_.disconnect();
+  connected_ = false;
+  conn_phase_ = ConnPhase::SCANNING;
+  set_status_("no reply, reconnecting");
+}
+
 void GicarBridge::check_recovery_() {
-  if (millis() - last_ok_at_ < BT_RECOVERY_TIMEOUT_MS)
+  if (!in_outage_)
     return;
-  if (recovery_reboots_ >= MAX_RECOVERY_REBOOTS) {
-    // Almost certainly just a machine that is switched off - stop rebooting
-    // and keep scanning. A successful connect re-arms this.
-    last_ok_at_ = millis();
-    ESP_LOGW(TAG, "Still no connection after %u recovery reboots - assuming the machine is off, will keep scanning",
-             recovery_reboots_);
+  uint32_t timeout = BT_RECOVERY_TIMEOUT_MS;
+  if (recovery_reboots_ == 0)
+    timeout = BT_FIRST_RECOVERY_TIMEOUT_MS;
+  else if (recovery_reboots_ >= MAX_RECOVERY_REBOOTS)
+    timeout = BT_SLOW_RECOVERY_TIMEOUT_MS;
+  if (millis() - outage_started_at_ < timeout)
     return;
+  // Saturates at the cap, which also spares the flash a write per reboot.
+  if (recovery_reboots_ < MAX_RECOVERY_REBOOTS) {
+    recovery_reboots_++;
+    recovery_pref_.save(&recovery_reboots_);
+    global_preferences->sync();
   }
-  recovery_reboots_++;
-  recovery_pref_.save(&recovery_reboots_);
-  global_preferences->sync();
-  ESP_LOGW(TAG, "No Bluetooth connection for %u minutes - rebooting to clear the stack (attempt %u/%u)",
-           BT_RECOVERY_TIMEOUT_MS / 60000, recovery_reboots_, MAX_RECOVERY_REBOOTS);
+  ESP_LOGW(TAG, "No valid reply for %u minutes - rebooting to clear the Bluetooth stack", (unsigned) (timeout / 60000));
   App.safe_reboot();
 }
 
 void GicarBridge::loop() {
+  // Runs whether or not we are linked: a link without replies is an outage too.
+  check_recovery_();
+
   if (!connected_) {
     if (serial_bt_.connected()) {
       connected_ = true;
       connected_at_ = millis();
-      note_connected_();
+      failed_requests_ = 0;
+      read_requested_ = true;
       set_status_("connected");
       return;
     }
@@ -603,11 +647,9 @@ void GicarBridge::loop() {
       // Nothing to pair with yet - wait for a PIN (set_pin_runtime restarts
       // the scan phase once one arrives). Not a wedge, so hold the watchdog off.
       set_status_("PIN required - set Bluetooth PIN");
-      last_ok_at_ = millis();
+      outage_started_at_ = millis();
       return;
     }
-
-    check_recovery_();
 
     switch (conn_phase_) {
       case ConnPhase::SCANNING: {
@@ -666,6 +708,7 @@ void GicarBridge::loop() {
 
   if (!serial_bt_.connected()) {
     ESP_LOGW(TAG, "Lost connection");
+    note_outage_();
     connected_ = false;
     set_status_("disconnected");
     state_ = State::IDLE;
@@ -684,11 +727,16 @@ void GicarBridge::loop() {
   }
 
   if (millis() - request_started_at_ > REQUEST_TIMEOUT_MS) {
-    if (state_ == State::RAW)
-      publish_raw_("no response (timed out)");
     ESP_LOGW(TAG, "Request timed out, got %d bytes", (int) rx_buffer_.size());
-    state_ = State::IDLE;
-    rx_buffer_.clear();
+    if (state_ == State::RAW) {
+      // The machine may simply not answer an arbitrary command, so this says
+      // nothing about the link.
+      publish_raw_("no response (timed out)");
+      state_ = State::IDLE;
+      rx_buffer_.clear();
+      return;
+    }
+    request_failed_();
     return;
   }
 
