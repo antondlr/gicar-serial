@@ -4,6 +4,7 @@
 #include "esphome/core/preferences.h"
 #include "memory_map.h"
 #include <BluetoothSerial.h>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -178,10 +179,9 @@ class GicarBridge : public PollingComponent {
   // live instead of relying on a hardcoded one.
   ConnPhase conn_phase_{ConnPhase::SCANNING};
   bool scanning_active_{false};
-  bool found_via_scan_{false};
+  std::atomic<bool> found_via_scan_{false};  // set from the Bluetooth task
   uint8_t scanned_mac_[6]{0};
   uint32_t scan_start_{0};
-  uint32_t last_scan_restart_{0};
   uint32_t phase_started_at_{0};
   uint8_t connect_attempts_{0};
 

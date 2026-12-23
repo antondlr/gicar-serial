@@ -48,7 +48,7 @@ class GicarAutotimerEnableSwitch : public switch_::Switch {
 
   ESPPreferenceObject &pref_() {
     if (!pref_made_) {
-      pref_obj_ = global_preferences->make_preference<Remembered>(this->get_object_id_hash());
+      pref_obj_ = this->make_entity_preference<Remembered>();
       pref_made_ = true;
     }
     return pref_obj_;

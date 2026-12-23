@@ -32,7 +32,7 @@ class GicarSelect : public select::Select {
         return;
       }
     }
-    ESP_LOGW("gicar", "%s: raw value %d has no matching option", this->get_name().c_str(), raw);
+    ESP_LOGW("gicar", "%s: raw value %d has no matching option", LOG_STR_ARG(this->get_log_name()), raw);
   }
 
  protected:

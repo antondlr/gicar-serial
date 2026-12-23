@@ -56,13 +56,13 @@ void GicarBridge::start_scan_() {
   // that may go stale (this module's address doesn't seem to change, but
   // scanning fresh each boot is cheap insurance and doubles as the required
   // pre-connect scan anyway).
-  serial_bt_.discoverAsync([this](BTAdvertisedDevice *device) {
-    std::string name = device->haveName() ? device->getName() : "(no name)";
-    ESP_LOGV(TAG, "  scan saw: %s @ %s", name.c_str(), device->getAddress().toString().c_str());
-    if (!found_via_scan_ && device->haveName() && name.find(device_name_) != std::string::npos) {
-      memcpy(scanned_mac_, *device->getAddress().getNative(), 6);
-      found_via_scan_ = true;
-      bt_device_ = name + " (" + device->getAddress().toString().c_str() + ")";
+  auto on_device = [this](const BluetoothSerial::DiscoveryResult &device) {
+    std::string name = device.name.c_str();
+    std::string address = device.address.toString().c_str();
+    ESP_LOGV(TAG, "  scan saw: %s @ %s", name.empty() ? "(no name)" : name.c_str(), address.c_str());
+    if (!found_via_scan_ && !name.empty() && name.find(device_name_) != std::string::npos) {
+      device.address.toEspBdAddr(scanned_mac_);
+      bt_device_ = name + " (" + address + ")";
       // The machine's own number is not in the memory map anywhere - the only
       // place it appears is the trailing digits of the advertised name, and
       // it matches the number on the machine's rating plate.
@@ -70,15 +70,20 @@ void GicarBridge::start_scan_() {
       for (char c : name)
         if (c >= '0' && c <= '9')
           bt_machine_number_ += c;
-      ESP_LOGI(TAG, "Found '%s' via scan @ %s", name.c_str(), device->getAddress().toString().c_str());
+      ESP_LOGI(TAG, "Found '%s' via scan @ %s", name.c_str(), address.c_str());
       // Force a fresh pairing here too - drop any stale/mismatched cached
       // link key from earlier sessions rather than trying to reuse it.
       esp_err_t err = esp_bt_gap_remove_bond_device(scanned_mac_);
       ESP_LOGI(TAG, "Cleared cached bond for scanned address (err=%d)", err);
-      serial_bt_.discoverAsyncStop();
+      // Keep this last: loop() stops the scan as soon as it sees the flag, and
+      // discoverStop() destroys this very callback - which is also why it must
+      // not be called from in here.
+      found_via_scan_ = true;
     }
-  });
-  last_scan_restart_ = millis();
+  };
+  BTStatus status = serial_bt_.discoverAsync(on_device, SCAN_DURATION_MS);
+  if (!status)
+    ESP_LOGW(TAG, "Could not start a scan: %s", status.toString());
 }
 
 struct PinPref {
@@ -90,8 +95,10 @@ void GicarBridge::start_bluetooth_() {
   if (pin_.empty())
     ESP_LOGW(TAG, "No Bluetooth PIN configured - set one via the Bluetooth PIN entity before pairing can start");
   else
-    serial_bt_.setPin(pin_.c_str(), pin_.length());
-  serial_bt_.begin("esphome-gicar", true);  // true = master (client) mode
+    serial_bt_.setPin(pin_.c_str());
+  BTStatus status = serial_bt_.begin("esphome-gicar", true);  // true = initiator (client) mode
+  if (!status)
+    ESP_LOGE(TAG, "Bluetooth failed to start: %s", status.toString());
 }
 
 // The module's classic-BT stack can end up in a state where scans simply
@@ -102,7 +109,7 @@ void GicarBridge::start_bluetooth_() {
 void GicarBridge::reconnect_bluetooth() {
   ESP_LOGI(TAG, "Reconnect requested - reinitialising the Bluetooth stack");
   if (scanning_active_)
-    serial_bt_.discoverAsyncStop();
+    serial_bt_.discoverStop();
   serial_bt_.disconnect();
   serial_bt_.end();
   start_bluetooth_();
@@ -183,14 +190,14 @@ void GicarBridge::set_pin_runtime(const std::string &pin) {
   pin_ = pin;
   pin_verified_ = false;
   save_pin_pref(pin_pref_, pin_, false);
-  serial_bt_.setPin(pin_.c_str(), pin_.length());
+  serial_bt_.setPin(pin_.c_str());
   if (pin_text_ != nullptr)
     pin_text_->publish_state(pin_);
   if (!connected_) {
     // Drop whatever bond the old PIN produced and start over right away.
     if (found_via_scan_)
       esp_bt_gap_remove_bond_device(scanned_mac_);
-    serial_bt_.discoverAsyncStop();
+    serial_bt_.discoverStop();
     scanning_active_ = false;
     conn_phase_ = ConnPhase::SCANNING;
   }
@@ -241,7 +248,7 @@ void GicarBridge::try_connect_() {
   ESP_LOGI(TAG, "Attempting SPP connection to %02X:%02X:%02X:%02X:%02X:%02X (attempt %d/%d)...", scanned_mac_[0],
            scanned_mac_[1], scanned_mac_[2], scanned_mac_[3], scanned_mac_[4], scanned_mac_[5], connect_attempts_,
            MAX_CONNECT_ATTEMPTS);
-  if (serial_bt_.connect(scanned_mac_)) {
+  if (serial_bt_.connect(BTAddress::fromEspBdAddr(scanned_mac_))) {
     connected_ = true;
     connected_at_ = millis();
     failed_requests_ = 0;
@@ -662,7 +669,7 @@ void GicarBridge::loop() {
           scan_start_ = millis();
         }
         if (found_via_scan_) {
-          serial_bt_.discoverAsyncStop();
+          serial_bt_.discoverStop();
           scanning_active_ = false;
           conn_phase_ = ConnPhase::CONNECTING;
           connect_attempts_ = 0;
@@ -670,17 +677,12 @@ void GicarBridge::loop() {
           set_status_("connecting");
           publish_status_();  // device just got discovered
         } else if (millis() - scan_start_ >= SCAN_DURATION_MS) {
-          ESP_LOGI(TAG, "Not found this scan, backing off %u ms before retrying", SCAN_IDLE_MS);
-          serial_bt_.discoverAsyncStop();
+          ESP_LOGI(TAG, "Not found this scan, backing off %u ms before retrying", (unsigned) SCAN_IDLE_MS);
+          serial_bt_.discoverStop();
           scanning_active_ = false;
           conn_phase_ = ConnPhase::IDLE_WAIT;
           phase_started_at_ = millis();
           set_status_("not found, waiting");
-        } else if (millis() - last_scan_restart_ > 50000) {
-          // A single discoverAsync() call caps out ~61s internally; restart
-          // if the scan window needs to be longer than that.
-          serial_bt_.discoverAsyncStop();
-          start_scan_();
         }
         return;
       }
