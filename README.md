@@ -42,7 +42,7 @@ Fair warning; while this seems to work fine for me, your machine may explode. Pr
 
 ```yaml
 packages:
-  gicar: github://antondlr/gicar-serial/esphome/gicar-bridge.yaml@v1.0.1
+  gicar: github://antondlr/gicar-serial/esphome/gicar-bridge.yaml@v1.0.2
 
 wifi:
   ssid: !secret wifi_ssid
